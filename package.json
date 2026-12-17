@@ -1,0 +1,109 @@
+{
+  "name": "token-cache-plugin",
+  "displayName": "Token & Prompt Cache",
+  "version": "1.0.0",
+  "type": "plugins",
+  "category": "performance",
+  "publisherTier": "official_optional",
+  "removable": true,
+  "audience": "system_only",
+  "trustStatus": "verified_official",
+  "description": "Official token-saving engine: provider-aware KV prompt caching, sticky API key affinity, workspace SHA-256 file analysis reuse, and multi-turn observation masking.",
+  "main": "extension.js",
+  "ui": "ui.js",
+  "migrations": "migrations/",
+  "contributes": {
+    "tray": false,
+    "rightSection": false,
+    "pipelines": [
+      "llm.provider.key",
+      "context.assemble",
+      "llm.payload.build",
+      "llm.usage.normalize",
+      "tool.output.record"
+    ],
+    "views": [
+      {
+        "id": "token-cache-settings",
+        "slot": "settings.section",
+        "title": "Token Cache"
+      }
+    ],
+    "commands": [
+      "token-cache.getConfig",
+      "token-cache.setConfig",
+      "token-cache.resetDefaults"
+    ]
+  },
+  "settingsSchema": {
+    "enablePromptCache": {
+      "type": "boolean",
+      "label": "Provider KV Prompt Caching",
+      "description": "Attach Anthropic ephemeral cache_control breakpoints and OpenAI/OpenRouter prompt_cache_key hints.",
+      "default": true,
+      "scope": "global"
+    },
+    "enableStickyKeyAffinity": {
+      "type": "boolean",
+      "label": "Sticky Multi-Account Key Affinity",
+      "description": "Pin each conversation consistently to one enabled provider API key (FNV-1a).",
+      "default": true,
+      "scope": "global"
+    },
+    "enableFileHashCache": {
+      "type": "boolean",
+      "label": "Workspace SHA-256 File Analysis Reuse",
+      "description": "Verify analyzed workspace files against disk hashes so unchanged files skip redundant re-reads.",
+      "default": true,
+      "scope": "global"
+    },
+    "enableObservationMasking": {
+      "type": "boolean",
+      "label": "Multi-Turn Observation Masking",
+      "description": "Mask stale tool outputs older than 2 turns and cap oversized fresh outputs in RAM.",
+      "default": true,
+      "scope": "global"
+    },
+    "freshCapChars": {
+      "type": "number",
+      "label": "Fresh Tool Output Cap (chars)",
+      "default": 6000,
+      "min": 1000,
+      "max": 50000,
+      "scope": "global"
+    },
+    "staleMaskThresholdChars": {
+      "type": "number",
+      "label": "Stale Mask Threshold (chars)",
+      "default": 4500,
+      "min": 500,
+      "max": 40000,
+      "scope": "global"
+    }
+  },
+  "schemaVersion": "1.0",
+  "permissions": [
+    "db.plugin_table",
+    "llm.pipeline",
+    "fs.read",
+    "ui.settings"
+  ],
+  "publisher": {
+    "id": "ostro-official",
+    "name": "OstroCowork Official"
+  },
+  "author": "Amar Kumar Singh <amar@ostrojs.com> (https://github.com/OstroCowork)",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/OstroCowork/token-cache-plugin#readme",
+  "bugs": {
+    "url": "https://github.com/OstroCowork/token-cache-plugin/issues"
+  },
+  "repository": {
+    "type": "git",
+    "provider": "github",
+    "url": "https://github.com/OstroCowork/token-cache-plugin.git",
+    "directory": "",
+    "branch": "main",
+    "browseUrl": "https://github.com/OstroCowork/token-cache-plugin"
+  }
+}
