@@ -12,8 +12,8 @@ const DEFAULT_CONFIG = Object.freeze({
   enableStickyKeyAffinity: true,
   enableFileHashCache: true,
   enableObservationMasking: true,
-  freshCapChars: 6000,
-  staleMaskThresholdChars: 4500,
+  freshCapChars: 5000,
+  staleMaskThresholdChars: 1100,
 });
 
 function fnv1a(text) {
@@ -53,7 +53,7 @@ function supportsPromptCacheKey(provider, model, baseUrl) {
 
 function isCacheParamRejectionError(status, errText) {
   if (status !== 400 && status !== 422) return false;
-  return /prompt_cache_key|cache_control|stream_options|include_usage|unknown field|additional properties|unexpected property/i.test(
+  return /prompt_cache_key|cache_control|stream_options|include_usage|reasoning_effort|reasoning|unknown field|additional properties|unexpected property/i.test(
     String(errText || '')
   );
 }
@@ -108,7 +108,7 @@ function sanitizeConfig(raw) {
     enableFileHashCache: src.enableFileHashCache !== false,
     enableObservationMasking: src.enableObservationMasking !== false,
     freshCapChars: Number.isFinite(freshCap) && freshCap >= 1000 && freshCap <= 50000 ? Math.round(freshCap) : DEFAULT_CONFIG.freshCapChars,
-    staleMaskThresholdChars: Number.isFinite(staleCap) && staleCap >= 500 && staleCap <= 40000 ? Math.round(staleCap) : DEFAULT_CONFIG.staleMaskThresholdChars,
+    staleMaskThresholdChars: Number.isFinite(staleCap) && staleCap >= 300 && staleCap <= 40000 ? Math.round(staleCap) : DEFAULT_CONFIG.staleMaskThresholdChars,
   };
 }
 
@@ -225,7 +225,7 @@ async function activate(context) {
         }
       }
 
-      const seed = `${ctx.provider}:${ctx.conversationId || ctx.workspacePath || 'default'}`;
+      const seed = `${ctx.provider}:${ctx.model || ''}:${ctx.workspacePath || ctx.conversationId || 'default'}`;
       const cacheKey = `ostro-${sha256(seed).slice(0, 16)}`;
 
       const nextBody = {
@@ -322,7 +322,7 @@ async function activate(context) {
         }
       } else if (ctx.phase === 'mask_observations' && activeConfig.enableObservationMasking) {
         const currentTurn = Number(ctx.currentTurn || 0);
-        if (currentTurn >= 2 && Array.isArray(ctx.messages) && ctx.metaByToolCallId) {
+        if (currentTurn >= 1 && Array.isArray(ctx.messages) && ctx.metaByToolCallId) {
           let maskedCount = 0;
           let savedChars = 0;
           for (const msg of ctx.messages) {
@@ -330,11 +330,26 @@ async function activate(context) {
             const tcId = msg.tool_call_id;
             if (!tcId) continue;
             const meta = ctx.metaByToolCallId.get(tcId);
-            if (!meta || meta.turn > currentTurn - 2) continue;
-            if (msg.content.length <= activeConfig.staleMaskThresholdChars || msg.content.startsWith('[Masked tool output')) continue;
+            if (!meta) continue;
+            const isDiscoveryTool = meta.toolName === 'list_files' || meta.toolName === 'search_code';
+            const minAgeTurns = isDiscoveryTool ? 1 : 2;
+            const thresholdChars = isDiscoveryTool ? Math.min(600, activeConfig.staleMaskThresholdChars) : activeConfig.staleMaskThresholdChars;
+            if (meta.turn > currentTurn - minAgeTurns) continue;
+            if (msg.content.length <= thresholdChars || msg.content.startsWith('[Masked tool output')) continue;
 
+            let hint = '';
+            try {
+              const parsed = JSON.parse(msg.content);
+              if (parsed && typeof parsed === 'object') {
+                if (parsed.summary) hint = ` summary="${String(parsed.summary).slice(0, 140)}"`;
+                else if (Array.isArray(parsed.entries)) hint = ` entries=${parsed.entries.length}`;
+                else if (Array.isArray(parsed.files)) hint = ` files=[${parsed.files.map((f) => f && f.relativePath).filter(Boolean).join(', ')}]`;
+              }
+            } catch {
+              // non-JSON tool result
+            }
             const origLen = msg.content.length;
-            const replacement = `[Masked tool output (${meta.toolName}, ${origLen} chars) stored in conversation_activities id="${meta.activityId}". Query via query_conversation_db({ sql: "SELECT substr(content, 1, 3000) FROM conversation_activities WHERE id = '${meta.activityId}'" }) if needed.]`;
+            const replacement = `[Masked tool output (${meta.toolName}, ${origLen} chars${hint}) stored in conversation_activities id="${meta.activityId}".]`;
             msg.content = replacement;
             maskedCount += 1;
             savedChars += Math.max(0, origLen - replacement.length);
