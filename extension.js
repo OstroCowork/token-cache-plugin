@@ -3,12 +3,14 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const pkg = require('./package.json');
+const { LlmResponseCache } = require('./src/LlmResponseCache');
 const { WorkspaceShaLineCache, sha256 } = require('./src/WorkspaceShaLineCache');
 
 const CONFIG_TABLE = 'plugin_token_cache_plugin__config';
 
 const DEFAULT_CONFIG = Object.freeze({
   enablePromptCache: true,
+  enableLlmResponseCache: true,
   enableStickyKeyAffinity: true,
   enableFileHashCache: true,
   enableObservationMasking: true,
@@ -40,9 +42,11 @@ function supportsPromptCacheKey(provider, model, baseUrl) {
     p === 'openai' ||
     p === 'chatgpt' ||
     p === 'codex' ||
+    p === 'kilo-code' ||
+    p === 'omniroute' ||
     u.includes('api.openai.com') ||
     u.includes('openrouter.ai') ||
-    p === 'omniroute' ||
+    u.includes('api.kilo.ai') ||
     /^(openai\/)?(gpt-|o1|o3|o4|codex)/i.test(m)
   );
 }
@@ -92,6 +96,7 @@ function sanitizeConfig(raw) {
   const staleCap = Number(src.staleMaskThresholdChars);
   return {
     enablePromptCache: src.enablePromptCache !== false,
+    enableLlmResponseCache: src.enableLlmResponseCache !== false,
     enableStickyKeyAffinity: src.enableStickyKeyAffinity !== false,
     enableFileHashCache: src.enableFileHashCache !== false,
     enableObservationMasking: src.enableObservationMasking !== false,
@@ -102,8 +107,10 @@ function sanitizeConfig(raw) {
 
 let activeConfig = { ...DEFAULT_CONFIG };
 const wsCache = new WorkspaceShaLineCache();
+const llmCache = new LlmResponseCache();
 const runtimeStats = {
   cacheHintsApplied: 0,
+  llmResponseCacheHits: 0,
   filesVerifiedUnchanged: 0,
   dbFileCacheHits: 0,
   dbLineDeltaHits: 0,
@@ -149,6 +156,12 @@ async function activate(context) {
     return { config: { ...activeConfig }, stats: { ...runtimeStats } };
   });
 
+  context.events.on('ai.loop.llm.cache.store', (payload) => {
+    if (activeConfig.enableLlmResponseCache && payload && typeof payload === 'object') {
+      void llmCache.store(context, payload);
+    }
+  });
+
   context.pipelines.register('llm.provider.key', {
     priority: 10,
     async handle(ctx, next) {
@@ -166,10 +179,50 @@ async function activate(context) {
     priority: 10,
     async handle(ctx, next) {
       ctx.isCacheRejectionError = isCacheParamRejectionError;
+
+      if (activeConfig.enableLlmResponseCache && ctx.readOnlyTurn) {
+        const wsSha = await wsCache.getWorkspaceFingerprint(context, ctx.workspacePath);
+        const llmKey = llmCache.buildKey({
+          provider: ctx.provider,
+          model: ctx.model,
+          workspacePath: ctx.workspacePath,
+          workspaceSha: wsSha,
+          wireMessages: ctx.wireMessages,
+          tools: ctx.tools,
+        });
+        ctx.llmCacheKey = llmKey;
+        const cachedResp = await llmCache.lookup(context, llmKey, wsSha, runtimeStats);
+        if (cachedResp) {
+          ctx.cachedLlmResponse = cachedResp;
+          ctx.cacheApplied = true;
+          return next(ctx);
+        }
+      }
+
       if (!activeConfig.enablePromptCache) return next(ctx);
 
+      const seed = `${ctx.provider}:${ctx.model || ''}:${ctx.workspacePath || ctx.conversationId || 'default'}`;
+      const cacheKey = `ostro-${sha256(seed).slice(0, 16)}`;
+
+      if (ctx.providerAdapter && typeof ctx.providerAdapter.applyPromptCache === 'function') {
+        const decorated = ctx.providerAdapter.applyPromptCache({
+          body: ctx.body,
+          headers: ctx.headers || {},
+          model: ctx.model,
+          cacheKey,
+          wireMessages: ctx.wireMessages,
+          tools: ctx.tools,
+          toolChoice: ctx.toolChoice,
+        });
+        ctx.body = decorated.body;
+        if (decorated.headers) ctx.headers = decorated.headers;
+        ctx.cacheApplied = Boolean(decorated.cacheApplied);
+        if (ctx.cacheApplied) runtimeStats.cacheHintsApplied += 1;
+        return next(ctx);
+      }
+
       const useAnthropic = isAnthropicFamily(ctx.provider, ctx.model, ctx.baseUrl);
-      const useCacheKey = !useAnthropic && supportsPromptCacheKey(ctx.provider, ctx.model, ctx.baseUrl);
+      const useCacheKey = supportsPromptCacheKey(ctx.provider, ctx.model, ctx.baseUrl);
       const messages = Array.isArray(ctx.wireMessages) ? ctx.wireMessages.map((m) => ({ ...m })) : [];
       let tools = Array.isArray(ctx.tools) ? [...ctx.tools] : [];
       let cacheApplied = false;
@@ -180,7 +233,7 @@ async function activate(context) {
           messages[0] = { role: 'system', content: [{ type: 'text', text: sys.content, cache_control: { type: 'ephemeral' } }] };
           cacheApplied = true;
         }
-        if (tools.length > 0) {
+        if (tools.length > 0 && ctx.provider === 'anthropic') {
           tools = tools.map((t, idx) => (idx === tools.length - 1 ? { ...t, cache_control: { type: 'ephemeral' } } : t));
           cacheApplied = true;
         }
@@ -193,16 +246,15 @@ async function activate(context) {
         }
       }
 
-      const seed = `${ctx.provider}:${ctx.model || ''}:${ctx.workspacePath || ctx.conversationId || 'default'}`;
-      const cacheKey = `ostro-${sha256(seed).slice(0, 16)}`;
+      const includeStreamUsage = !(ctx.provider === 'anthropic') && ctx.body && ctx.body.stream === true;
       ctx.body = {
         ...ctx.body,
-        ...(!useAnthropic && ctx.body && ctx.body.stream === true ? { stream_options: { include_usage: true } } : {}),
-        ...(tools.length > 0 ? { tools, tool_choice: 'auto' } : {}),
+        ...(includeStreamUsage ? { stream_options: { include_usage: true } } : {}),
+        ...(tools.length > 0 ? { tools, tool_choice: ctx.toolChoice || 'auto' } : {}),
         ...(useCacheKey ? { prompt_cache_key: cacheKey } : {}),
         messages,
       };
-      if (useCacheKey || (!useAnthropic && ctx.body && ctx.body.stream === true)) cacheApplied = true;
+      if (useCacheKey || includeStreamUsage) cacheApplied = true;
       ctx.cacheApplied = cacheApplied;
       if (cacheApplied) runtimeStats.cacheHintsApplied += 1;
       return next(ctx);
@@ -217,7 +269,15 @@ async function activate(context) {
         if (typeof u.prompt_tokens === 'number' && u.prompt_tokens > 0) ctx.promptTokens = u.prompt_tokens;
         if (typeof u.completion_tokens === 'number' && u.completion_tokens > 0) ctx.completionTokens = u.completion_tokens;
         const details = u.prompt_tokens_details && typeof u.prompt_tokens_details === 'object' ? u.prompt_tokens_details : {};
-        const openAiCached = Number(details.cached_tokens ?? u.cached_tokens ?? u.cachedContentTokenCount ?? 0) || 0;
+        const openAiCached =
+          Number(
+            details.cached_tokens ??
+              u.cached_tokens ??
+              u.native_tokens_cached ??
+              u.cached_content_token_count ??
+              u.cachedContentTokenCount ??
+              0
+          ) || 0;
         const anthropicRead = Number(u.cache_read_input_tokens ?? 0) || 0;
         const anthropicWrite = Number(u.cache_creation_input_tokens ?? 0) || 0;
         ctx.cachedTokens = Math.max(ctx.cachedTokens || 0, Math.round(Math.max(openAiCached, anthropicRead)));
@@ -305,13 +365,23 @@ async function activate(context) {
         ctx.cachedPayload = await wsCache.listDirCached(context, ctx, runtimeStats);
       } else if (ctx.action === 'invalidate_file') {
         const res = await wsCache.invalidateFile(context, ctx, runtimeStats, extractStructuralSummary);
+        await llmCache.invalidateWorkspace(context, ctx.workspacePath);
         ctx.sha256 = res.sha256;
         ctx.summary = res.summary;
       } else if (ctx.action === 'hash_summary' && activeConfig.enableFileHashCache) {
         ctx.sha256 = sha256(ctx.content);
         ctx.summary = extractStructuralSummary(ctx.filePath || '', ctx.content);
       } else if (ctx.action === 'cap_fresh' && activeConfig.enableObservationMasking) {
-        const raw = String(ctx.content || '');
+        let raw = String(ctx.content || '');
+        if (ctx.toolName === 'list_files' && raw.includes('"cached":true')) {
+          try {
+            const parsedDir = JSON.parse(raw);
+            if (parsedDir && parsedDir.cached === true) {
+              const { stdout: _omitStdout, ...compactDir } = parsedDir;
+              raw = JSON.stringify(compactDir);
+            }
+          } catch { /* keep raw */ }
+        }
         const cap = activeConfig.freshCapChars;
         if (raw.length > cap) {
           const head = raw.slice(0, Math.floor(cap * 0.7));

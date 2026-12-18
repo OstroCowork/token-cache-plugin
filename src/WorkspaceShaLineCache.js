@@ -44,17 +44,40 @@ class WorkspaceShaLineCache {
     }
   }
 
-  recordAgentDelivered(agentName, id, sha, interval) {
-    const key = `${String(agentName || 'Agent')}::${id}::${sha}`;
+  workerKey(ctx) {
+    const reqPart = String(ctx.requestId || ctx.conversationId || 'req');
+    const lanePart = String(ctx.laneId || ctx.agentName || 'Agent');
+    return `${reqPart}::${lanePart}`;
+  }
+
+  recordAgentDelivered(ctx, id, sha, interval) {
+    const key = `${this.workerKey(ctx)}::${id}::${sha}`;
     const prev = this.agentDeliveredRanges.get(key) || [];
     this.agentDeliveredRanges.set(key, normalizeIntervals([...prev, interval]));
   }
 
-  isAlreadyInAgentContext(agentName, id, sha, reqStart, reqEnd) {
+  isAlreadyInAgentContext(ctx, id, sha, reqStart, reqEnd) {
     const hyd = this.hydratedRanges.get(`${id}::${sha}`) || [];
-    const deliv = this.agentDeliveredRanges.get(`${String(agentName || 'Agent')}::${id}::${sha}`) || [];
+    const deliv = this.agentDeliveredRanges.get(`${this.workerKey(ctx)}::${id}::${sha}`) || [];
     const combined = normalizeIntervals([...hyd, ...deliv]);
     return subtractIntervals(reqStart, reqEnd, combined).length === 0;
+  }
+
+  async getWorkspaceFingerprint(context, wsRaw) {
+    const ws = normWorkspace(wsRaw);
+    if (!ws) return '';
+    let rows = [];
+    try {
+      rows = (await context.db?.select(FILE_CACHE_TABLE, { workspace_path: ws }, 60)) || [];
+    } catch {
+      rows = Array.from(this.memFiles.values()).filter((r) => r.workspace_path === ws);
+    }
+    if (!Array.isArray(rows) || rows.length === 0) return '';
+    const sig = rows
+      .map((r) => `${r.file_path}:${r.sha256}`)
+      .sort()
+      .join('|');
+    return sha256(sig).slice(0, 16);
   }
 
   async getFileRow(context, id) {
@@ -129,13 +152,13 @@ class WorkspaceShaLineCache {
     if (existing && existing.sha256 && existing.sha256 !== diskSha) {
       stats.cacheInvalidations += 1;
       await this.deleteFileRow(context, id);
-    } else if (!ctx.force && existing && existing.sha256 === diskSha) {
+    } else if (existing && existing.sha256 === diskSha) {
       const covered = parseRangesJson(existing.ranges_json);
       const uncovered = subtractIntervals(reqStart, reqEnd, covered);
       if (uncovered.length === 0) {
         stats.dbFileCacheHits += 1;
         const sliceText = lines.slice(reqStart - 1, reqEnd).join('\n').slice(0, maxPreview);
-        const alreadyInCtx = this.isAlreadyInAgentContext(ctx.agentName, id, diskSha, reqStart, reqEnd);
+        const alreadyInCtx = this.isAlreadyInAgentContext(ctx, id, diskSha, reqStart, reqEnd);
         if (alreadyInCtx) {
           stats.charsSaved += sliceText.length;
           return {
@@ -149,10 +172,10 @@ class WorkspaceShaLineCache {
             range: `${reqStart}-${reqEnd}`,
             cachedRange: formatIntervals(covered),
             analyzedBy: existing.analyzed_by || '',
-            note: `DB SHA-256 cache hit (#Line ${reqStart}-${reqEnd} unchanged; already analyzed${existing.analyzed_by ? ` by ${existing.analyzed_by}` : ''} — reuse <db_workspace_cache>).`,
+            note: `DB SHA-256 cache hit (#Line ${reqStart}-${reqEnd} unchanged; already in your context above${existing.analyzed_by ? ` from ${existing.analyzed_by}` : ''} — do NOT call read_file on "${rel}" again).`,
           };
         }
-        this.recordAgentDelivered(ctx.agentName, id, diskSha, [reqStart, reqEnd]);
+        this.recordAgentDelivered(ctx, id, diskSha, [reqStart, reqEnd]);
         return {
           ok: true,
           cached: true,
@@ -186,7 +209,7 @@ class WorkspaceShaLineCache {
         updated_at: Date.now(),
       });
       stats.dbLineDeltaHits += 1;
-      this.recordAgentDelivered(ctx.agentName, id, diskSha, [reqStart, reqEnd]);
+      this.recordAgentDelivered(ctx, id, diskSha, [reqStart, reqEnd]);
       return {
         ok: true,
         cached: true,
@@ -217,7 +240,7 @@ class WorkspaceShaLineCache {
         analyzed_by: String(ctx.agentName || 'Agent'),
         updated_at: Date.now(),
       });
-      this.recordAgentDelivered(ctx.agentName, id, diskSha, [reqStart, reqEnd]);
+      this.recordAgentDelivered(ctx, id, diskSha, [reqStart, reqEnd]);
     }
     return {
       ok: true,
@@ -242,7 +265,7 @@ class WorkspaceShaLineCache {
     const id = `${ws}::${relDir}::${maxDepth}`;
     const existing = ws ? await this.getDirRow(context, id) : null;
 
-    if (!ctx.force && existing && existing.dir_sha256 === dirSha) {
+    if (existing && existing.dir_sha256 === dirSha) {
       stats.dbDirCacheHits += 1;
       stats.charsSaved += JSON.stringify(entries).length;
       return {
