@@ -31,6 +31,30 @@ class WorkspaceShaLineCache {
   constructor() {
     this.memFiles = new Map();
     this.memDirs = new Map();
+    this.hydratedRanges = new Map();
+    this.agentDeliveredRanges = new Map();
+  }
+
+  clearDeliveredForId(id) {
+    for (const k of this.hydratedRanges.keys()) {
+      if (k.startsWith(`${id}::`)) this.hydratedRanges.delete(k);
+    }
+    for (const k of this.agentDeliveredRanges.keys()) {
+      if (k.includes(`::${id}::`)) this.agentDeliveredRanges.delete(k);
+    }
+  }
+
+  recordAgentDelivered(agentName, id, sha, interval) {
+    const key = `${String(agentName || 'Agent')}::${id}::${sha}`;
+    const prev = this.agentDeliveredRanges.get(key) || [];
+    this.agentDeliveredRanges.set(key, normalizeIntervals([...prev, interval]));
+  }
+
+  isAlreadyInAgentContext(agentName, id, sha, reqStart, reqEnd) {
+    const hyd = this.hydratedRanges.get(`${id}::${sha}`) || [];
+    const deliv = this.agentDeliveredRanges.get(`${String(agentName || 'Agent')}::${id}::${sha}`) || [];
+    const combined = normalizeIntervals([...hyd, ...deliv]);
+    return subtractIntervals(reqStart, reqEnd, combined).length === 0;
   }
 
   async getFileRow(context, id) {
@@ -54,6 +78,7 @@ class WorkspaceShaLineCache {
 
   async deleteFileRow(context, id) {
     this.memFiles.delete(id);
+    this.clearDeliveredForId(id);
     try {
       await context.db?.delete(FILE_CACHE_TABLE, { id });
     } catch { /* isolated test fallback */ }
@@ -109,11 +134,27 @@ class WorkspaceShaLineCache {
       const uncovered = subtractIntervals(reqStart, reqEnd, covered);
       if (uncovered.length === 0) {
         stats.dbFileCacheHits += 1;
-        const saved = lines.slice(reqStart - 1, reqEnd).join('\n').length;
-        stats.charsSaved += saved;
+        const sliceText = lines.slice(reqStart - 1, reqEnd).join('\n').slice(0, maxPreview);
+        const alreadyInCtx = this.isAlreadyInAgentContext(ctx.agentName, id, diskSha, reqStart, reqEnd);
+        if (alreadyInCtx) {
+          stats.charsSaved += sliceText.length;
+          return {
+            ok: true,
+            unchanged: true,
+            cached: true,
+            cacheMode: 'hit',
+            sha256: diskSha,
+            summary: existing.summary || summary,
+            totalLines,
+            range: `${reqStart}-${reqEnd}`,
+            cachedRange: formatIntervals(covered),
+            analyzedBy: existing.analyzed_by || '',
+            note: `DB SHA-256 cache hit (#Line ${reqStart}-${reqEnd} unchanged; already analyzed${existing.analyzed_by ? ` by ${existing.analyzed_by}` : ''} — reuse <db_workspace_cache>).`,
+          };
+        }
+        this.recordAgentDelivered(ctx.agentName, id, diskSha, [reqStart, reqEnd]);
         return {
           ok: true,
-          unchanged: true,
           cached: true,
           cacheMode: 'hit',
           sha256: diskSha,
@@ -122,7 +163,8 @@ class WorkspaceShaLineCache {
           range: `${reqStart}-${reqEnd}`,
           cachedRange: formatIntervals(covered),
           analyzedBy: existing.analyzed_by || '',
-          note: `DB SHA-256 cache hit (#Line ${reqStart}-${reqEnd} unchanged; already analyzed${existing.analyzed_by ? ` by ${existing.analyzed_by}` : ''} — reuse <db_workspace_cache>).`,
+          note: `Served #Line ${reqStart}-${reqEnd} from DB SHA-256 cache (analyzed${existing.analyzed_by ? ` by ${existing.analyzed_by}` : ''}).`,
+          content: sliceText,
         };
       }
 
@@ -144,6 +186,7 @@ class WorkspaceShaLineCache {
         updated_at: Date.now(),
       });
       stats.dbLineDeltaHits += 1;
+      this.recordAgentDelivered(ctx.agentName, id, diskSha, [reqStart, reqEnd]);
       return {
         ok: true,
         cached: true,
@@ -174,6 +217,7 @@ class WorkspaceShaLineCache {
         analyzed_by: String(ctx.agentName || 'Agent'),
         updated_at: Date.now(),
       });
+      this.recordAgentDelivered(ctx.agentName, id, diskSha, [reqStart, reqEnd]);
     }
     return {
       ok: true,
@@ -295,13 +339,20 @@ class WorkspaceShaLineCache {
     validFiles.sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0));
     const fileSections = [];
     for (const f of validFiles) {
-      const rangeText = formatIntervals(parseRangesJson(f.ranges_json)) || `1-${f.total_lines}`;
+      const parsedIntervals = parseRangesJson(f.ranges_json);
+      const rangeText = formatIntervals(parsedIntervals) || `1-${f.total_lines}`;
       const header = `### ${f.file_path} [#Line ${rangeText} of ${f.total_lines} · sha256:${String(f.sha256).slice(0, 10)}]`;
       const body = String(f.cached_content || '');
       if (body && used + header.length + body.length + 20 <= maxChars) {
         const block = `${header}\n\`\`\`\n${body}\n\`\`\``;
         fileSections.push(block);
         used += block.length;
+        const bodyLines = body.split('\n').length;
+        const embeddedEnd = Math.min(Number(f.total_lines || bodyLines), bodyLines);
+        const embeddedIntervals = parsedIntervals.length > 0 && body.length < SINGLE_CACHED_FILE_CAP
+          ? parsedIntervals
+          : [[1, embeddedEnd]];
+        this.hydratedRanges.set(`${f.id}::${f.sha256}`, embeddedIntervals);
       } else {
         const compactLine = `- ${f.file_path} [#Line ${rangeText} · sha256:${String(f.sha256).slice(0, 10)}]: ${f.summary}`;
         if (used + compactLine.length <= maxChars) {
